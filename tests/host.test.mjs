@@ -18,11 +18,12 @@ async function fixture(t) {
     sessions: { flush: async () => {} },
     goals: { get: () => ({ ...originalGoal }), clear: (agent, ref) => cleared.push({ id: agent.session.id, ref }) },
     sessionPersistence: {
-      locate: header => ({ kind: 'jsonl', path: join(root, header.id, 'session.jsonl') }),
+      stat: async id => ({ location: { kind: 'jsonl', path: join(root, id, 'session.jsonl') } }),
       list: async () => [...sessions.values()].map(header => ({ header })),
     },
     sessionController: {
-      fork: async ({ sessionId }) => {
+      fork: async ({ sessionId, origin }) => {
+        assert.equal(origin, 'side');
         const id = 'child-' + ++count;
         const header = { id, parentSession: sessionId };
         sessions.set(id, header);
