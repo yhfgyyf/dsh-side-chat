@@ -49,11 +49,30 @@ window.__ModuleLoader__.load({
 				return;
 			}
 		}
+		function firstQuestion(entries, boundary) {
+			let first;
+			for (let i = entries.length - 1; i >= 0; i--) {
+				const row = entries[i];
+				if (row.type !== "event") continue;
+				const { seq, type, data } = row.event;
+				if (seq < boundary) break;
+				if (type !== "user/message") continue;
+				const message = data.message ?? data;
+				if (message.source?.kind === "user") first = message;
+			}
+			if (!first) return;
+			const text = typeof first.content === "string" ? first.content : (first.content ?? []).filter((block) => block.type === "text").map((block) => block.text).join(" ");
+			const title = text.replace(/^> .*$/gm, "").replace(/\s+/g, " ").trim();
+			if (!title) return text.trim() ? "引用提问" : "附件提问";
+			const chars = Array.from(title.slice(0, 200));
+			return chars.length > 80 ? chars.slice(0, 80).join("") + "…" : title;
+		}
 		var SideChats = class {
 			constructor(ctx) {
 				this.ctx = ctx;
 				this.owned = /* @__PURE__ */ new Map();
 				this.entries = {};
+				this.byChild = /* @__PURE__ */ new Map();
 				this.listeners = /* @__PURE__ */ new Set();
 				this.opening = /* @__PURE__ */ new Map();
 				this.closing = /* @__PURE__ */ new Map();
@@ -64,12 +83,32 @@ window.__ModuleLoader__.load({
 				};
 				this.getSnapshot = () => this.entries;
 			}
-			publish(parentId, entry) {
+			publish(parentId, entry, select = false) {
+				if (entry) this.byChild.set(entry.childId, entry);
+				const current = this.entries[parentId];
+				const keep = !select && current?.childId !== entry?.childId;
 				this.entries = {
 					...this.entries,
-					[parentId]: entry
+					[parentId]: keep ? current : entry
 				};
 				for (const listener of this.listeners) listener();
+			}
+			select(parentId, childId) {
+				const entry = this.byChild.get(childId);
+				if (entry?.parentId === parentId && !this.closing.has(childId) && this.entries[parentId] !== entry) this.publish(parentId, entry, true);
+			}
+			tabClosed(parentId, childId) {
+				const current = this.entries[parentId];
+				const next = current?.childId === childId ? this.ctx.sidebarRight.tabsIn(parentId).map((tab) => this.byChild.get(parseSideAddress(tab.contentId)?.childId)).findLast((other) => other?.parentId === parentId && other.childId !== childId && !this.closing.has(other.childId)) : current;
+				this.publish(parentId, next, true);
+			}
+			reveal(parentId, childId) {
+				if (!this.owns(parentId, childId) || this.closing.has(childId)) return;
+				this.select(parentId, childId);
+				this.ctx.sidebarRight.openResourceIn(parentId, sideAddress(parentId, childId), {
+					kind: TAB_KIND,
+					revealIfOpened: true
+				});
 			}
 			isSide(sessionId) {
 				return this.owned.has(sessionId);
@@ -87,13 +126,15 @@ window.__ModuleLoader__.load({
 			async attach(parentId, childId) {
 				if (this.disposed) throw new Error("侧聊插件已停用。");
 				if (!this.owns(parentId, childId)) throw new Error("这条记录不是当前主会话的侧聊。");
-				const existing = this.entries[parentId];
-				if (existing?.childId === childId && existing.reference) {
+				const existing = this.byChild.get(childId);
+				if (existing?.reference) {
 					await existing.ready;
-					return this.entries[parentId];
+					return this.byChild.get(childId);
 				}
-				if (existing?.reference) throw new Error("当前主会话已有另一个侧聊。");
-				const reference = this.ctx.sessions.retain(childId, { source: "controllerOperation" });
+				const reference = this.ctx.sessions.retain(childId, {
+					source: "controllerOperation",
+					facets: { conversation: true }
+				});
 				const identity = this.owned.get(childId);
 				const hold = this.ctx.remote.sideChat.hold(identity);
 				let acknowledge, refuse;
@@ -122,16 +163,31 @@ window.__ModuleLoader__.load({
 				try {
 					await entry.ready;
 					if (this.disposed) throw new Error("侧聊插件已停用。");
+					if (!this.owns(parentId, childId) || this.closing.has(childId)) throw new Error("侧聊已结束。");
 					const ready = {
 						...entry,
-						phase: "ready"
+						phase: "ready",
+						show: () => this.reveal(parentId, childId)
 					};
+					const source = reference.binding.eventSource;
+					const readTitle = () => {
+						const title = firstQuestion(source.getSnapshot().entries, identity.visibleFromSeq);
+						if (!title || this.byChild.get(childId) !== ready) return;
+						ready.stopTitle();
+						this.publish(parentId, {
+							...ready,
+							title,
+							stopTitle: void 0
+						});
+					};
+					ready.stopTitle = source.subscribe(readTitle);
 					this.publish(parentId, ready);
-					return ready;
+					readTitle();
+					return this.byChild.get(childId);
 				} catch (error) {
 					reference.release();
 					hold.dispose();
-					this.publish(parentId, {
+					if (this.owns(parentId, childId)) this.publish(parentId, {
 						parentId,
 						childId,
 						phase: "error",
@@ -171,7 +227,7 @@ window.__ModuleLoader__.load({
 					parent.release();
 				}
 			}
-			async open(parentId) {
+			async open(parentId, { fresh = false } = {}) {
 				if (this.disposed) throw new Error("侧聊插件已停用。");
 				if (this.isSide(parentId)) throw new Error("侧聊中不能再开启侧聊，请回到主会话。");
 				const closing = this.closing.get(this.entries[parentId]?.childId);
@@ -179,7 +235,7 @@ window.__ModuleLoader__.load({
 				let pending = this.opening.get(parentId);
 				if (!pending) {
 					const existing = this.entries[parentId];
-					if (existing?.phase === "ready") pending = Promise.resolve(existing);
+					if (!fresh && existing?.phase === "ready") pending = Promise.resolve(existing);
 					else pending = this.create(parentId);
 					this.opening.set(parentId, pending);
 				}
@@ -190,10 +246,7 @@ window.__ModuleLoader__.load({
 					if (this.opening.get(parentId) === pending) this.opening.delete(parentId);
 				}
 				if (this.disposed) throw new Error("侧聊插件已停用。");
-				this.ctx.sidebarRight.openResourceIn(parentId, sideAddress(parentId, entry.childId), {
-					kind: TAB_KIND,
-					revealIfOpened: true
-				});
+				this.reveal(parentId, entry.childId);
 				return entry;
 			}
 			async ask(parentId, question) {
@@ -214,14 +267,7 @@ window.__ModuleLoader__.load({
 					pending = (async () => {
 						const result = await this.ctx.remote.sideChat.discard(this.owned.get(childId));
 						if (!result.ok) throw new Error(result.error.message);
-						const entry = this.entries[parentId];
-						if (entry?.childId === childId) {
-							entry.hold.dispose();
-							entry.reference?.release();
-							this.publish(parentId, void 0);
-						}
-						this.owned.delete(childId);
-						this.dismissStale(parentId, childId);
+						this.expire(parentId, childId);
 					})();
 					this.closing.set(childId, pending);
 				}
@@ -232,11 +278,14 @@ window.__ModuleLoader__.load({
 				}
 			}
 			expire(parentId, childId) {
-				const entry = this.entries[parentId];
-				if (entry?.childId !== childId) return;
+				if (!this.owns(parentId, childId)) return;
+				const entry = this.byChild.get(childId);
 				this.owned.delete(childId);
-				entry.reference?.release();
-				this.publish(parentId, void 0);
+				this.byChild.delete(childId);
+				entry?.stopTitle?.();
+				entry?.hold?.dispose();
+				entry?.reference?.release();
+				this.tabClosed(parentId, childId);
 				this.dismissStale(parentId, childId);
 			}
 			dismissStale(parentId, childId) {
@@ -280,6 +329,128 @@ window.__ModuleLoader__.load({
 					return claim(session);
 				}
 			};
+		}
+		//#endregion
+		//#region src/panel.jsx
+		function ChatGlyph({ status }) {
+			return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("svg", {
+				width: "16",
+				height: "16",
+				viewBox: "0 0 24 24",
+				fill: "none",
+				stroke: "currentColor",
+				strokeWidth: "1.8",
+				strokeLinecap: "round",
+				strokeLinejoin: "round",
+				"aria-hidden": "true",
+				children: [
+					/* @__PURE__ */ (0, react_jsx_runtime.jsx)("path", { d: "M5.1 17.3a8.9 8.9 0 1 1 3.6 2.6L4 21l1.1-3.7Z" }),
+					status === "running" && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("path", {
+						d: "M8.5 11.5h.1m3.4 0h.1m3.4 0h.1",
+						strokeWidth: "2.5"
+					}),
+					(status === "attention" || status === "failed") && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("path", { d: "M12 7.5v5m0 3v.1" })
+				]
+			});
+		}
+		function NewSide({ sessionId, chats }) {
+			return /* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+				type: "button",
+				className: "dsh-side-chat-open",
+				title: "新建侧聊",
+				"aria-label": "新建侧聊",
+				onClick: () => {
+					chats.open(sessionId, { fresh: true }).catch((error) => chats.notify(sessionId, error));
+				},
+				children: /* @__PURE__ */ (0, react_jsx_runtime.jsx)("svg", {
+					width: "16",
+					height: "16",
+					viewBox: "0 0 16 16",
+					stroke: "currentColor",
+					strokeWidth: "1.5",
+					strokeLinecap: "round",
+					"aria-hidden": "true",
+					children: /* @__PURE__ */ (0, react_jsx_runtime.jsx)("path", { d: "M8 2.5v11M2.5 8h11" })
+				})
+			});
+		}
+		function SideTitle({ chats, useTabInfo }) {
+			const { tab } = useTabInfo();
+			const id = parseSideAddress(tab.contentId)?.childId;
+			const title = (0, react.useSyncExternalStore)(chats.subscribe, () => chats.byChild.get(id)?.title);
+			return /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+				className: "dsh-side-chat-label",
+				title,
+				children: title ?? "侧聊"
+			});
+		}
+		function panelItems(chats, parentId, statuses) {
+			let previous, previousStatus, rows;
+			return {
+				subscribe(listener) {
+					const off = chats.subscribe(listener);
+					const offStatus = statuses.subscribe(listener);
+					return () => {
+						off();
+						offStatus();
+					};
+				},
+				getSnapshot() {
+					const current = chats.getSnapshot();
+					const status = statuses.getSnapshot();
+					if (current === previous && status === previousStatus) return rows;
+					previous = current;
+					previousStatus = status;
+					rows = [];
+					for (const entry of chats.byChild.values()) {
+						if (entry.parentId !== parentId || entry.phase !== "ready") continue;
+						const state = status.get(entry.childId);
+						rows.push({
+							id: entry.childId,
+							text: entry.title ?? "新侧聊",
+							time: null,
+							status: state?.pendingInteraction ? "attention" : state?.running ? "running" : state?.completionFailed ? "failed" : entry.title ? "done" : "inactive",
+							action: {
+								kind: "goto",
+								onClick: entry.show
+							}
+						});
+					}
+					return rows;
+				}
+			};
+		}
+		function mountSidePanel(ctx, chats) {
+			ctx.inject([
+				"uiSession",
+				"uiSession.sessionStatus",
+				"sessionPanelActivities"
+			], (scope) => {
+				scope.effect(() => scope.sessionPanelActivities.register({
+					id: TAB_ID,
+					order: 180,
+					title: () => "侧边聊天",
+					observe: (sessionId) => panelItems(chats, sessionId, scope.uiSession.sessionStatus)
+				}), "side-chat: session panel");
+				scope.effect(() => ctx.sidebarRight.registerCloseHandler(TAB_KIND, (parentId, tab) => {
+					const target = parseSideAddress(tab.contentId);
+					if (target?.parentId === parentId && chats.owns(parentId, target.childId)) chats.tabClosed(parentId, target.childId);
+				}), "side-chat: detach tab");
+			});
+			for (const name of ["conversation.session.panel.activity.icon", "conversation.session.panel.activity.item.status"]) ctx.slots.inject(name, () => ctx.slots.register({
+				name,
+				key: TAB_ID
+			}, ChatGlyph));
+			ctx.slots.inject("conversation.session.panel.section.actions", () => ctx.slots.register({
+				name: "conversation.session.panel.section.actions",
+				key: TAB_ID,
+				inject: () => ({ chats })
+			}, NewSide));
+			ctx.slots.inject("sidebar.right.pane.tab.title", () => ctx.slots.register({
+				name: "sidebar.right.pane.tab.title",
+				key: TAB_ID,
+				inject: () => ({ chats })
+			}, SideTitle));
 		}
 		//#endregion
 		//#region src/remote.js
@@ -424,6 +595,7 @@ window.__ModuleLoader__.load({
 		];
 		var css = `
 .dsh-side-chat{height:100%;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.dsh-side-chat-label{display:block;max-width:16em;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .dsh-side-chat-status{padding:12px;font-size:13px}
 .dsh-side-chat-open{background:transparent;border:0;display:inline-flex;align-items:center;justify-content:center;gap:4px;color:inherit;cursor:pointer;padding:5px;border-radius:6px}
 .dsh-side-chat-open:hover{background:var(--dsw-alias-interactive-bg-hover)}
@@ -538,13 +710,12 @@ window.__ModuleLoader__.load({
 			}, { slots: { views: ChatView } });
 		}
 		function SideTab({ sessionId, useTabInfo, SessionProvider, renderSlot, chats }) {
-			const { tab, sidebar } = useTabInfo();
+			const { tab } = useTabInfo();
 			const target = parseSideAddress(tab.contentId);
-			const entry = (0, react.useSyncExternalStore)(chats.subscribe, chats.getSnapshot)[sessionId];
+			const entry = (0, react.useSyncExternalStore)(chats.subscribe, () => chats.byChild.get(target?.childId));
 			(0, react.useLayoutEffect)(() => {
-				if (!sidebar.expanded && !tab.visible && target?.parentId === sessionId && chats.owns(sessionId, target.childId)) chats.close(sessionId, target.childId).catch((error) => chats.notify(sessionId, error));
+				if (tab.visible && target?.parentId === sessionId) chats.select(sessionId, target.childId);
 			}, [
-				sidebar.expanded,
 				tab.visible,
 				sessionId,
 				target?.parentId,
@@ -593,6 +764,7 @@ window.__ModuleLoader__.load({
 		}
 		function mountUI(ctx, unmount) {
 			const chats = new SideChats(ctx);
+			mountSidePanel(ctx, chats);
 			ctx.effect(() => ctx.reflect.provide("sideChats", chats), "side-chat: selection draft access");
 			ctx.effect(() => async () => {
 				await chats.dispose();
@@ -651,10 +823,6 @@ window.__ModuleLoader__.load({
 				},
 				title: () => "侧聊"
 			}), "side-chat: sidebar type");
-			ctx.effect(() => ctx.sidebarRight.registerCloseHandler(TAB_KIND, (parentId, tab) => {
-				const target = parseSideAddress(tab.contentId);
-				if (target?.parentId === parentId && chats.getSnapshot()[parentId]?.childId === target.childId) chats.close(parentId, target.childId).catch((error) => chats.notify(parentId, error));
-			}), "side-chat: sidebar close");
 			ctx.slots.inject("sidebar.right.pane.tab", () => ctx.slots.register({
 				name: "sidebar.right.pane.tab",
 				key: TAB_ID,

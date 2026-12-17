@@ -14,11 +14,35 @@ export function parseSideAddress(address) {
   catch { return; }
 }
 
+// Work backwards so a long inherited conversation is never scanned on each event.
+function firstQuestion(entries, boundary) {
+  let first;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const row = entries[i];
+    if (row.type !== 'event') continue;
+    const { seq, type, data } = row.event;
+    if (seq < boundary) break;
+    if (type !== 'user/message') continue;
+    const message = data.message ?? data;
+    if (message.source?.kind === 'user') first = message;
+  }
+  if (!first) return;
+  const text = typeof first.content === 'string' ? first.content
+    : (first.content ?? []).filter(block => block.type === 'text').map(block => block.text).join(' ');
+  const title = text.replace(/^> .*$/gm, '').replace(/\s+/g, ' ').trim();
+  if (!title) return text.trim() ? '引用提问' : '附件提问';
+  const chars = Array.from(title.slice(0, 200));
+  return chars.length > 80 ? chars.slice(0, 80).join('') + '…' : title;
+}
+
 export class SideChats {
   constructor(ctx) {
     this.ctx = ctx;
     this.owned = new Map();
+    // Quotes and /side use the selected tab. The panel also owns closed tabs'
+    // conversations, including their drafts and live streams, until disposal.
     this.entries = {};
+    this.byChild = new Map();
     this.listeners = new Set();
     this.opening = new Map();
     this.closing = new Map();
@@ -27,9 +51,37 @@ export class SideChats {
     this.getSnapshot = () => this.entries;
   }
 
-  publish(parentId, entry) {
-    this.entries = { ...this.entries, [parentId]: entry };
+  publish(parentId, entry, select = false) {
+    if (entry) this.byChild.set(entry.childId, entry);
+    const current = this.entries[parentId];
+    // A late title update must not reselect a closed tab.
+    const keep = !select && current?.childId !== entry?.childId;
+    this.entries = { ...this.entries, [parentId]: keep ? current : entry };
     for (const listener of this.listeners) listener();
+  }
+
+  select(parentId, childId) {
+    const entry = this.byChild.get(childId);
+    if (entry?.parentId === parentId && !this.closing.has(childId) && this.entries[parentId] !== entry) {
+      this.publish(parentId, entry, true);
+    }
+  }
+
+  tabClosed(parentId, childId) {
+    const current = this.entries[parentId];
+    // DSH calls the handler before removing the tab from the layout.
+    const next = current?.childId === childId
+      ? this.ctx.sidebarRight.tabsIn(parentId)
+        .map(tab => this.byChild.get(parseSideAddress(tab.contentId)?.childId))
+        .findLast(other => other?.parentId === parentId && other.childId !== childId && !this.closing.has(other.childId))
+      : current;
+    this.publish(parentId, next, true);
+  }
+
+  reveal(parentId, childId) {
+    if (!this.owns(parentId, childId) || this.closing.has(childId)) return;
+    this.select(parentId, childId);
+    this.ctx.sidebarRight.openResourceIn(parentId, sideAddress(parentId, childId), { kind: TAB_KIND, revealIfOpened: true });
   }
 
   isSide(sessionId) { return this.owned.has(sessionId); }
@@ -46,13 +98,13 @@ export class SideChats {
   async attach(parentId, childId) {
     if (this.disposed) throw new Error('侧聊插件已停用。');
     if (!this.owns(parentId, childId)) throw new Error('这条记录不是当前主会话的侧聊。');
-    const existing = this.entries[parentId];
-    if (existing?.childId === childId && existing.reference) {
+    const existing = this.byChild.get(childId);
+    if (existing?.reference) {
       await existing.ready;
-      return this.entries[parentId];
+      return this.byChild.get(childId);
     }
-    if (existing?.reference) throw new Error('当前主会话已有另一个侧聊。');
-    const reference = this.ctx.sessions.retain(childId, { source: 'controllerOperation' });
+    // rc.2 only builds chat nodes while a mounted view retains the conversation facet.
+    const reference = this.ctx.sessions.retain(childId, { source: 'controllerOperation', facets: { conversation: true } });
     const identity = this.owned.get(childId);
     const hold = this.ctx.remote.sideChat.hold(identity);
     let acknowledge, refuse;
@@ -71,13 +123,23 @@ export class SideChats {
     try {
       await entry.ready;
       if (this.disposed) throw new Error('侧聊插件已停用。');
-      const ready = { ...entry, phase: 'ready' };
+      if (!this.owns(parentId, childId) || this.closing.has(childId)) throw new Error('侧聊已结束。');
+      const ready = { ...entry, phase: 'ready', show: () => this.reveal(parentId, childId) };
+      const source = reference.binding.eventSource;
+      const readTitle = () => {
+        const title = firstQuestion(source.getSnapshot().entries, identity.visibleFromSeq);
+        if (!title || this.byChild.get(childId) !== ready) return;
+        ready.stopTitle();
+        this.publish(parentId, { ...ready, title, stopTitle: undefined });
+      };
+      ready.stopTitle = source.subscribe(readTitle);
       this.publish(parentId, ready);
-      return ready;
+      readTitle();
+      return this.byChild.get(childId);
     } catch (error) {
       reference.release();
       hold.dispose();
-      this.publish(parentId, { parentId, childId, phase: 'error', error: error.message ?? String(error) });
+      if (this.owns(parentId, childId)) this.publish(parentId, { parentId, childId, phase: 'error', error: error.message ?? String(error) });
       throw error;
     }
   }
@@ -108,7 +170,7 @@ export class SideChats {
     } finally { parent.release(); }
   }
 
-  async open(parentId) {
+  async open(parentId, { fresh = false } = {}) {
     if (this.disposed) throw new Error('侧聊插件已停用。');
     if (this.isSide(parentId)) throw new Error('侧聊中不能再开启侧聊，请回到主会话。');
     const closing = this.closing.get(this.entries[parentId]?.childId);
@@ -116,7 +178,7 @@ export class SideChats {
     let pending = this.opening.get(parentId);
     if (!pending) {
       const existing = this.entries[parentId];
-      if (existing?.phase === 'ready') pending = Promise.resolve(existing);
+      if (!fresh && existing?.phase === 'ready') pending = Promise.resolve(existing);
       else pending = this.create(parentId);
       this.opening.set(parentId, pending);
     }
@@ -125,7 +187,7 @@ export class SideChats {
     finally { if (this.opening.get(parentId) === pending) this.opening.delete(parentId); }
     if (this.disposed) throw new Error('侧聊插件已停用。');
     // Address the captured owner even if the user changed the main selection.
-    this.ctx.sidebarRight.openResourceIn(parentId, sideAddress(parentId, entry.childId), { kind: TAB_KIND, revealIfOpened: true });
+    this.reveal(parentId, entry.childId);
     return entry;
   }
 
@@ -145,14 +207,7 @@ export class SideChats {
       pending = (async () => {
         const result = await this.ctx.remote.sideChat.discard(this.owned.get(childId));
         if (!result.ok) throw new Error(result.error.message);
-        const entry = this.entries[parentId];
-        if (entry?.childId === childId) {
-          entry.hold.dispose();
-          entry.reference?.release();
-          this.publish(parentId, undefined);
-        }
-        this.owned.delete(childId);
-        this.dismissStale(parentId, childId);
+        this.expire(parentId, childId);
       })();
       this.closing.set(childId, pending);
     }
@@ -161,11 +216,14 @@ export class SideChats {
   }
 
   expire(parentId, childId) {
-    const entry = this.entries[parentId];
-    if (entry?.childId !== childId) return;
+    if (!this.owns(parentId, childId)) return;
+    const entry = this.byChild.get(childId);
     this.owned.delete(childId);
-    entry.reference?.release();
-    this.publish(parentId, undefined);
+    this.byChild.delete(childId);
+    entry?.stopTitle?.();
+    entry?.hold?.dispose();
+    entry?.reference?.release();
+    this.tabClosed(parentId, childId);
     this.dismissStale(parentId, childId);
   }
 

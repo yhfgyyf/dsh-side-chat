@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
 import { SideChats, sideInputSource, parseSideAddress, TAB_ID, TAB_KIND } from './controller.js';
+import { mountSidePanel } from './panel.jsx';
 import { sideChatRemote } from './remote.js';
 import { sidePresentation, withoutSideSessions } from './presentation.js';
 
@@ -7,6 +8,7 @@ export const inject = ['sessions', 'resources', 'slots', 'commandUi', 'inputTrig
 
 const css = `
 .dsh-side-chat{height:100%;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.dsh-side-chat-label{display:block;max-width:16em;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .dsh-side-chat-status{padding:12px;font-size:13px}
 .dsh-side-chat-open{background:transparent;border:0;display:inline-flex;align-items:center;justify-content:center;gap:4px;color:inherit;cursor:pointer;padding:5px;border-radius:6px}
 .dsh-side-chat-open:hover{background:var(--dsw-alias-interactive-bg-hover)}
@@ -77,15 +79,12 @@ function SideConversation({ useSession, useConversation, useSessions, sessionId,
 }
 
 function SideTab({ sessionId, useTabInfo, SessionProvider, renderSlot, chats }) {
-  const { tab, sidebar } = useTabInfo();
+  const { tab } = useTabInfo();
   const target = parseSideAddress(tab.contentId);
-  const snapshot = useSyncExternalStore(chats.subscribe, chats.getSnapshot);
-  const entry = snapshot[sessionId];
+  const entry = useSyncExternalStore(chats.subscribe, () => chats.byChild.get(target?.childId));
   useLayoutEffect(() => {
-    if (!sidebar.expanded && !tab.visible && target?.parentId === sessionId && chats.owns(sessionId, target.childId)) {
-      void chats.close(sessionId, target.childId).catch(error => chats.notify(sessionId, error));
-    }
-  }, [sidebar.expanded, tab.visible, sessionId, target?.parentId, target?.childId, chats]);
+    if (tab.visible && target?.parentId === sessionId) chats.select(sessionId, target.childId);
+  }, [tab.visible, sessionId, target?.parentId, target?.childId, chats]);
   useEffect(() => {
     if (target?.parentId !== sessionId) return;
     if (!chats.owns(sessionId, target.childId)) { chats.dismissStale(sessionId, target.childId); return; }
@@ -105,6 +104,7 @@ export async function apply(ctx) {
 
 function mountUI(ctx, unmount) {
   const chats = new SideChats(ctx);
+  mountSidePanel(ctx, chats);
   // Desktop selection actions open the same temporary chat as /side. They only
   // prepare its composer; sending remains an explicit user action.
   ctx.effect(() => ctx.reflect.provide('sideChats', chats), 'side-chat: selection draft access');
@@ -144,12 +144,6 @@ function mountUI(ctx, unmount) {
       return target !== undefined && chats.owns(target.parentId, target.childId);
     }, title: () => '侧聊',
   }), 'side-chat: sidebar type');
-  ctx.effect(() => ctx.sidebarRight.registerCloseHandler(TAB_KIND, (parentId, tab) => {
-    const target = parseSideAddress(tab.contentId);
-    if (target?.parentId === parentId && chats.getSnapshot()[parentId]?.childId === target.childId) {
-      void chats.close(parentId, target.childId).catch(error => chats.notify(parentId, error));
-    }
-  }), 'side-chat: sidebar close');
   ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
     name: 'sidebar.right.pane.tab', key: TAB_ID, inject: () => ({ chats }),
     children: { 'dsh.side-chat.conversation': { kind: 'single', scope: 'session' } },

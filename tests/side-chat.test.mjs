@@ -3,16 +3,20 @@ import assert from 'node:assert/strict';
 import { SideChats, sideInputSource, sideAddress } from '../src/controller.js';
 
 function fixture() {
-  const calls = { fork: [], send: [], discard: [], open: [], released: [], notices: [] };
+  const calls = { fork: [], send: [], discard: [], open: [], retained: [], released: [], notices: [] };
   const bindings = new Map();
-  const options = { events: [{ type: 'event', event: { seq: 18 } }, { type: 'transient', event: { seq: 19 } }], tabs: [] };
+  const options = { listeners: new Map(), events: [{ type: 'event', event: { seq: 18 } }, { type: 'transient', event: { seq: 19 } }], tabs: [] };
   const ctx = {
     sessions: {
       list: { getSnapshot: () => ({ byId: { parent: { displayTitle: '主任务', running: true } } }) },
       scope: id => ({ sessionId: id }),
-      retain(id) {
+      retain(id, use) {
+        calls.retained.push({ id, facets: use.facets });
         if (!bindings.has(id)) bindings.set(id, {
-          eventSource: { getSnapshot: () => ({ entries: options.events }) },
+          eventSource: { getSnapshot: () => ({ entries: options.events }), subscribe(listener) {
+            options.listeners.set(id, listener);
+            return () => options.listeners.delete(id);
+          } },
           session: {
             prompt: async content => { calls.send.push({ id, text: content[0].text }); if (options.sendError) throw options.sendError; return { ok: true }; },
           },
@@ -22,7 +26,15 @@ function fixture() {
         return { sessionId: id, binding, ready: Promise.resolve(binding), release() { if (!released) { calls.released.push(id); released = true; } } };
       },
     },
-    sidebarRight: { tabsIn: () => options.tabs, openResourceIn: (...args) => { calls.open.push(args); }, closeIn() {} },
+    sidebarRight: {
+      tabsIn: () => options.tabs,
+      openResourceIn: (...args) => {
+        calls.open.push(args);
+        const contentId = args[1];
+        if (!options.tabs.some(tab => tab.contentId === contentId)) options.tabs.push({ id: contentId, contentId });
+      },
+      closeIn: (_, id) => { options.tabs = options.tabs.filter(tab => tab.id !== id); },
+    },
     conversation: { input: { for: scope => ({ notify: (level, text) => calls.notices.push({ id: scope.sessionId, level, text }) }) } },
     remote: { sideChat: {
       open: async request => {
@@ -73,6 +85,19 @@ test('side question forks the latest durable context while the parent runs; all 
   await chats.dispose();
 });
 
+test('a live side retains its conversation view across follow-ups until explicit disposal', async () => {
+  const { chats, calls } = fixture();
+  await chats.open('parent');
+  await chats.ask('parent', 'follow-up');
+  assert.deepEqual(calls.retained, [
+    { id: 'parent', facets: undefined },
+    { id: 'child', facets: { conversation: true } },
+  ]);
+  assert.deepEqual(calls.released, ['parent']);
+  await chats.close('parent', 'child');
+  assert.deepEqual(calls.released, ['parent', 'child']);
+});
+
 test('concurrent opens share one fork; later questions reuse the same independently addressed chat', async () => {
   const { chats, calls, options } = fixture();
   let proceed;
@@ -88,7 +113,7 @@ test('concurrent opens share one fork; later questions reuse the same independen
   await chats.dispose();
 });
 
-test('closing discards only an owned side; a cleanup failure retains ownership for retry', async () => {
+test('explicit cleanup discards only an owned side and retains ownership on failure for retry', async () => {
   const { chats, calls, options } = fixture();
   await chats.open('parent');
   options.discardError = new Error('offline');
@@ -148,4 +173,86 @@ test('/side with text is claimed; attachments and failures never submit the draf
   assert.deepEqual(await outcome.claim.submit('问题'), { kind: 'error', text: 'send denied' });
   assert.deepEqual(calls.send, [{ id: 'child-2', text: '问题' }]);
   await chats.dispose();
+});
+
+test('tab close retains each conversation for the panel without routing new prompts to closed tabs', async () => {
+  const { ctx, chats, calls, options } = fixture();
+  const first = await chats.open('parent');
+  const second = await chats.open('parent', { fresh: true });
+  const closeTab = id => {
+    chats.tabClosed('parent', id);
+    ctx.sidebarRight.closeIn('parent', sideAddress('parent', id));
+  };
+  closeTab(second.childId);
+  assert.equal((await chats.open('parent')).childId, first.childId);
+  closeTab(first.childId);
+  options.events.push({ type: 'event', event: { seq: 25, type: 'user/message', data: { source: { kind: 'user' }, content: 'Delayed title' } } });
+  options.listeners.get(first.childId)();
+  assert.equal(chats.getSnapshot().parent, undefined);
+  assert.equal(chats.byChild.get(first.childId).title, 'Delayed title');
+  assert.deepEqual(calls.discard, []);
+  assert.deepEqual(calls.released, ['parent', 'parent']);
+  const fresh = await chats.open('parent');
+  assert.equal(calls.fork.length, 3);
+  chats.byChild.get(second.childId).show();
+  assert.equal((await chats.open('parent')).reference, second.reference);
+  closeTab(second.childId);
+  assert.equal(chats.getSnapshot().parent.childId, fresh.childId);
+  await chats.close('parent', fresh.childId);
+  assert.equal(chats.getSnapshot().parent, undefined);
+  await chats.dispose();
+  assert.deepEqual(calls.discard.map(row => row.childId).sort(), [first.childId, second.childId, fresh.childId].sort());
+});
+
+test('panel adds independent sides, reuses the selected side and explicitly discards only the requested one', async () => {
+  const { chats, calls } = fixture();
+  const first = await chats.open('parent');
+  const second = await chats.open('parent', { fresh: true });
+  assert.notEqual(first.childId, second.childId);
+  assert.equal(chats.getSnapshot().parent.childId, second.childId);
+  await chats.ask('parent', 'second only');
+  chats.reveal('parent', first.childId);
+  await chats.ask('parent', 'first only');
+  assert.deepEqual(calls.send, [
+    { id: second.childId, text: 'second only' },
+    { id: first.childId, text: 'first only' },
+  ]);
+  assert.equal(calls.fork.length, 2);
+  await chats.close('parent', first.childId);
+  assert.equal((await chats.open('parent')).childId, second.childId);
+  assert.equal(chats.isSide(first.childId), false);
+  assert.equal(chats.isSide(second.childId), true);
+  assert.deepEqual(calls.discard.map(item => item.childId), [first.childId]);
+  await chats.dispose();
+  assert.deepEqual(calls.discard.map(item => item.childId), [first.childId, second.childId]);
+});
+
+test('rows cannot navigate to another parent or revive a disposed side', async () => {
+  const { chats, calls } = fixture();
+  const a = await chats.open('a'), b = await chats.open('b');
+  chats.reveal('a', b.childId);
+  await chats.close('a', a.childId);
+  chats.reveal('a', a.childId);
+  assert.equal(calls.open.length, 2);
+  assert.equal(chats.getSnapshot().a, undefined);
+  assert.equal(chats.getSnapshot().b.childId, b.childId);
+  await chats.dispose();
+});
+
+test('panel titles use only the first post-fork question, excluding quoted text, injected context and later turns', async () => {
+  const { chats, options } = fixture();
+  const message = (seq, kind, text) => ({ type: 'event', event: { seq, type: 'user/message',
+    data: { source: { kind }, content: [{ type: 'text', text }] } } });
+  options.events.push(message(19, 'user', '主会话的标题'));
+  const { childId } = await chats.open('parent');
+  options.events.push(message(24, 'context', '隐藏的运行时提示'));
+  options.listeners.get(childId)();
+  assert.equal(chats.getSnapshot().parent.title, undefined);
+  options.events.push(message(25, 'user', '> 选中的原文\n\n  解释  这段代码  '), message(27, 'user', '追问'));
+  options.listeners.get(childId)();
+  assert.equal(chats.getSnapshot().parent.title, '解释 这段代码');
+  assert.equal(options.listeners.size, 0);
+  await chats.open('parent', { fresh: true });
+  await chats.dispose();
+  assert.equal(options.listeners.size, 0);
 });

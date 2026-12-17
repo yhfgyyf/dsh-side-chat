@@ -1,6 +1,6 @@
 {
   "name": "dsh-side-chat",
-  "version": "0.1.10",
+  "version": "0.1.14-rc.2",
   "description": "独立侧聊：继承当前上下文，在右侧提问并保持主会话继续运行",
   "type": "module",
   "license": "Apache-2.0",
@@ -35,10 +35,10 @@
     "url": "https://github.com/yhfgyyf/dsh-side-chat/issues"
   },
   "engines": {
-    "dsh": "0.3.0-alpha.1"
+    "dsh": "0.3.0-alpha.1 || 0.3.0-rc.2"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-typert-protocol": "0.2.0-rc.1 || 0.2.1-rc.2 || 0.2.2-alpha.2 || 0.2.2-rc.1 || 0.2.3-alpha.2 || 0.3.0-alpha.1"
+    "@deepseek-ai/dsh-typert-protocol": "0.2.0-rc.1 || 0.2.1-rc.2 || 0.2.2-alpha.2 || 0.2.2-rc.1 || 0.2.3-alpha.2 || 0.3.0-alpha.1 || 0.3.0-rc.2"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-typert-protocol": {

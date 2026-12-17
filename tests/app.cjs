@@ -68,7 +68,7 @@ if (!baseline) {
   }
 }
 const requests = [];
-let releaseParent, advanceParent, finished = false, started = false, failureCode = 0, webChild, webUrl, webLog = '';
+let releaseParent, advanceParent, releaseSide, finished = false, started = false, failureCode = 0, webChild, webUrl, webLog = '';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(fn, label, timeout = 15000) {
   const start = Date.now();
@@ -85,7 +85,7 @@ const mock = createServer(async (req, res) => {
   const lastUser = [...request.messages].reverse().find(message => message.role === 'user');
   const prompt = typeof lastUser?.content === 'string' ? lastUser.content : (lastUser?.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n');
   const titleRequest = JSON.stringify(request.system).includes('Create a concise title');
-  const question = titleRequest ? 'title' : prompt.includes('SIDE_SLOW_QUESTION') ? 'slow-side' : prompt.includes('SIDE_REFRESH_QUESTION') ? 'refresh' : prompt.includes('SIDE_FOLLOWUP') ? 'followup' : prompt.includes('SIDE_INLINE_QUESTION') ? 'side' : prompt.includes('PARENT_RUNNING') ? 'parent' : 'other';
+  const question = titleRequest ? 'title' : prompt.includes('比较两种方案的适用场景') ? 'second-side' : prompt.includes('SIDE_SLOW_QUESTION') ? 'slow-side' : prompt.includes('SIDE_REFRESH_QUESTION') ? 'refresh' : prompt.includes('SIDE_FOLLOWUP') ? 'followup' : prompt.includes('SIDE_INLINE_QUESTION') ? 'side' : prompt.includes('PARENT_RUNNING') ? 'parent' : 'other';
   requests.push({ question, request });
   const context = texts.join('\n');
   const answer = question === 'refresh' ? JSON.stringify(request).includes('PARENT_PROGRESS_BETA') ? 'SIDE_PROGRESS_OK' : 'SIDE_PROGRESS_MISSING' : question === 'side' ? context.includes('CONTEXT_TOKEN_ALPHA') ? 'SIDE_CONTEXT_OK' : 'SIDE_CONTEXT_MISSING' : question === 'followup' ? context.includes('SIDE_CONTEXT_OK') ? 'SIDE_FOLLOWUP_OK' : 'SIDE_FOLLOWUP_MISSING' : question === 'parent' ? 'PARENT_FINISHED' : 'Local fixture';
@@ -107,6 +107,7 @@ const mock = createServer(async (req, res) => {
     advanceParent = () => emit('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'PARENT_PROGRESS_BETA ' } });
     releaseParent = end;
   } else if (question === 'slow-side') {
+    releaseSide = end;
     emit('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'SIDE_RUNNING ' } });
     res.once('close', () => { report.sideStreamClosed = true; });
   } else setTimeout(end, 30);
@@ -136,9 +137,11 @@ app.on('quit', () => { if (failureCode) process.exit(failureCode); });
 app.on('web-contents-created', (_event, contents) => contents.on('console-message', details => {
   if (details.level !== 'error') return;
   const message = String(details.message).replace(/token=[^\s&"']+/g, 'token=[redacted]');
-  // This exact disconnect diagnostic also occurs in the native no-plugin
-  // reload baseline. Preserve it separately from plugin/renderer failures.
-  if (!baseline && report.reloaded && message === '[cordis-client-runner] syncing inspect providers failed: Error: client api: dynamicCordisRunner/syncInspectManifest has no active Connection') {
+  // Both disconnect diagnostics occur on native reload without the side plugin.
+  if (!baseline && report.reloaded && [
+    '[cordis-client-runner] syncing inspect providers failed: Error: client api: dynamicCordisRunner/syncInspectManifest has no active Connection',
+    '[cordis-client-runner] syncing inspect providers failed: Error: gateway/cancelled: client api: Remote invocation "dynamicCordisRunner/syncInspectManifest" was aborted',
+  ].includes(message)) {
     report.frameworkDiagnostics.push(message); return;
   }
   report.console.push(message);
@@ -228,12 +231,13 @@ async function run(host) {
   assert.notEqual(childId, parentId);
   assert.ok(await js(`window.__dshSideChatTest.get('sidebarRight').tabsIn(${JSON.stringify(parentId)}).some(tab=>tab.id===${JSON.stringify(originalTab.id)}&&tab.kind==='files')`));
   await until(() => js(`document.querySelector('[data-side-chat-session]')?.innerText.includes('SIDE_CONTEXT_OK')`), 'Side reply did not contain the inherited context');
+  assert.ok(await js(`document.querySelector('[data-side-chat-session]').innerText.includes('SIDE_INLINE_QUESTION')`));
   assert.equal(await running(parentId), true);
   assert.deepEqual(await entries(parentId), before);
   assert.equal(await js(`document.querySelector('[data-side-chat-session]').innerText.includes('CONTEXT_TOKEN_ALPHA')`), false);
   assert.equal(await js(`document.querySelector('[data-side-chat-session]').innerText.includes('PARENT_RUNNING')`), false);
   assert.ok(JSON.stringify(requests.find(row => row.question === 'side').request).includes('reference context only'));
-  assert.equal(await js(`document.body.innerText.split('\\n').filter(line=>line.trim()==='侧聊').length`), 1, 'A temporary side appeared as an ordinary chat-list record');
+  assert.ok(!await js(`document.querySelector('[data-sidebar-scrollport]')?.innerText.includes('侧聊')`), 'A temporary side appeared as an ordinary chat-list record');
   assert.equal(await js(`window.__dshSideChatTest.sessions.scopeOf(window.__dshSideChatTest.sessions.binding(${JSON.stringify(childId)}).ctx)`), childId);
   report.checks.push('Inline /side uses inherited reference context without displaying parent records or continuing the parent task; parent events stay unchanged');
   assert.equal(await js(`!!document.querySelector('.dsh-side-chat-bar')`), false);
@@ -242,6 +246,27 @@ async function run(host) {
   assert.equal(await running(parentId), true);
   assert.deepEqual(await entries(parentId), before);
   report.checks.push('The embedded native conversation supports streaming and a second question with its own history');
+  const panel = '[data-session-panel-section="dsh-side-chat"]';
+  // Kept-alive workspaces can have hidden panel toggles in the same document.
+  const visible = selector => `Array.from(document.querySelectorAll('${selector}')).find(e => e.getClientRects().length && e.checkVisibility())`;
+  const showPanel = async (expectSides = true) => {
+    // Wait until opening/restoring a sidebar has settled. A resize across the
+    // docking threshold dismisses a transient panel opened mid-animation.
+    let lastX, stable = 0;
+    await until(async () => {
+      const x = await js(`${visible('[data-session-panel-toggle]:not([aria-disabled="true"])')}?.getBoundingClientRect().x`);
+      stable = x !== undefined && x === lastX ? stable + 1 : 0;
+      lastX = x;
+      return stable >= 3;
+    }, 'Session panel toggle did not settle');
+    await js(`${visible('[data-session-panel-toggle][aria-expanded="false"]')}?.click()`);
+    await until(() => js(`!!${visible('[data-session-panel]:not([data-session-panel-motion])')}`), 'Session panel did not open');
+    if (expectSides) await until(() => js(`!!${visible(panel)}`), 'Missing side chat activity in native session panel', 3500);
+  };
+  const sideRows = () => js(`Array.from(${visible(panel)}?.querySelectorAll('[data-activity-text]') ?? [], e => e.textContent)`);
+  await showPanel();
+  assert.deepEqual(await sideRows(), ['SIDE_INLINE_QUESTION']);
+  report.checks.push('Session panel lists the first side question, omitting inherited history and follow-ups');
   advanceParent();
   await until(() => js(`document.body.innerText.includes('PARENT_PROGRESS_BETA')`), 'Main progress did not reach the frontend');
   await submit(childId, 'SIDE_REFRESH_QUESTION');
@@ -249,16 +274,97 @@ async function run(host) {
   assert.ok(!await js(`document.querySelector('[data-side-chat-session]').innerText.includes('PARENT_PROGRESS_BETA')`), 'Parent progress leaked into the visible side transcript');
   assert.deepEqual(await entries(parentId), before);
   report.checks.push('A later side question sees newly streamed main progress as hidden reference context while the main turn stays running');
+  const hidePanel = async () => {
+    await js(`${visible('[data-session-panel-toggle][aria-expanded="true"]')}?.click()`);
+    await until(() => js(`!${visible('[data-session-panel]')}`), 'Panel is still open');
+  };
+  const activeSide = () => js(`${visible('[data-side-chat-session]')}?.dataset.sideChatSession`);
+  const selectRow = async id => {
+    await js(`${visible(panel)}.querySelector('[data-activity-row="${id}"] button').click()`);
+    await until(async () => await activeSide() === id, 'Session panel opened the wrong side');
+    await hidePanel();
+  };
+  const closeActive = async id => {
+    assert.equal(await activeSide(), id);
+    await js(`(()=>{const tab=window.__dshSideChatTest.get('sidebarRight').active();document.querySelector('[data-dockkit-tab-close="'+CSS.escape(tab.id)+'"]').click()})()`);
+    await until(() => js(`!document.querySelector('[data-side-chat-session="${id}"]')`), 'The side tab did not unmount');
+  };
+  const countBeforeSwitch = requests.filter(row => row.question !== 'title').length;
+  await hidePanel();
+  await js(`window.__dshSideChatTest.conversation.input.for(window.__dshSideChatTest.sessions.scope("${childId}")).setDraft('DRAFT_TO_KEEP')`);
   await js(`document.querySelector('[data-sidebar-right-toggle]').click()`);
-  await until(() => js(`!window.__dshSideChatTest.sessions.list.getSnapshot().byId[${JSON.stringify(childId)}]`), 'Collapsing the native sidebar kept the temporary side session alive');
+  await until(() => js(`!window.__dshSideChatTest.get('sidebarRight').isExpanded()`), 'Sidebar did not collapse');
+  await showPanel();
+  assert.deepEqual(await sideRows(), ['SIDE_INLINE_QUESTION']);
+  await selectRow(childId);
+  assert.ok(await js(`document.querySelector('[data-side-chat-session] [contenteditable="true"]').innerText.includes('DRAFT_TO_KEEP')`));
+  assert.ok(await js(`document.querySelector('[data-side-chat-session]').innerText.includes('SIDE_PROGRESS_OK')`));
+  assert.equal(requests.filter(row => row.question !== 'title').length, countBeforeSwitch);
+  report.checks.push('Collapse hides the temporary tab. A panel row restores the same branch, draft and replies without submitting');
+  await showPanel();
+  await js(`document.querySelector('${panel} button[aria-label="新建侧聊"]').click()`);
+  const other = await until(async () => { const id = await activeSide(); return id && id !== childId ? id : null; }, 'Panel did not create another temporary side');
+  await hidePanel();
+  await until(() => js(`!!document.querySelector('[data-side-chat-session="${other}"] [contenteditable="true"]')`), 'Second side did not load');
+  assert.equal(requests.filter(row => row.question !== 'title').length, countBeforeSwitch);
+  await submit(other, '比较两种方案的适用场景');
+  await until(() => js(`document.querySelector('[data-side-chat-session="${other}"]').innerText.includes('Local fixture')`), 'Missing second reply');
+  const secondRequest = JSON.stringify(requests.find(row => row.question === 'second-side').request);
+  assert.ok(secondRequest.includes('CONTEXT_TOKEN_ALPHA') && !secondRequest.includes('SIDE_INLINE_QUESTION') && !secondRequest.includes('DRAFT_TO_KEEP'));
+  await showPanel();
+  await until(async () => (await sideRows()).includes('比较两种方案的适用场景'), 'Second side title not updated');
+  assert.deepEqual((await sideRows()).sort(), ['SIDE_INLINE_QUESTION', '比较两种方案的适用场景'].sort());
+  assert.ok(!await js(`document.querySelector('[data-sidebar-scrollport]')?.innerText.includes('比较两种方案的适用场景')`));
+  await sleep(350);
+  writeFileSync(join(data, 'side-panel.png'), (await host.capturePage()).resize({width:1200}).toPNG());
+  await hidePanel();
+  const switchMain = async id => {
+    await js(`window.__dshSideChatTest.uiWorkspace.openSession("${id}")`);
+    await until(() => js(`window.__dshSideChatTest.get('sidebarRight').mounted.getSnapshot() === "${id}"`), 'Main session did not switch');
+    await until(() => js(`!!${visible(`[data-conversation-session="${id}"]`)}`), 'Main view did not switch');
+  };
+  const separate = await js(`window.__dshSideChatTest.sessions.create({cwd:${JSON.stringify(workspace)}})`);
+  await switchMain(separate);
+  await until(() => js(`window.__dshSideChatTest.sessions.binding("${separate}")?.session.getSnapshot().openState === 'open'`), 'Separate session did not open');
+  await submit(separate, 'SEPARATE_MAIN');
+  await until(() => js(`document.querySelector('[data-conversation-session="${separate}"]')?.innerText.includes('Local fixture')`), 'Separate conversation did not render');
+  await showPanel(false);
+  assert.deepEqual(await sideRows(), []);
+  await hidePanel();
+  await switchMain(parentId);
+  await until(async () => await activeSide() === other, 'Sidebar did not restore the selected chat');
+  await showPanel();
+  assert.equal((await sideRows()).length, 2);
+  report.checks.push('Switching main sessions keeps both temporary chats scoped to their owner');
+  await selectRow(childId);
   await submit(parentId, '/side');
-  const afterCollapse = await until(() => js(`(()=>{const id=document.querySelector('[data-side-chat-session]')?.getAttribute('data-side-chat-session');return id&&id!==${JSON.stringify(childId)}?id:null;})()`), 'Side did not reopen with a fresh identity after collapse');
-  assert.notEqual(afterCollapse, childId);
-  const reopenedText = await js(`document.querySelector('[data-side-chat-session]').innerText`);
-  assert.ok(!reopenedText.includes('SIDE_CONTEXT_OK') && !reopenedText.includes('SIDE_FOLLOWUP_OK') && !reopenedText.includes('SIDE_PROGRESS_OK'));
-  childId = afterCollapse;
+  assert.equal(await activeSide(), childId);
+  assert.ok(await js(`document.querySelector('[data-side-chat-session="${childId}"] [contenteditable="true"]').innerText.includes('DRAFT_TO_KEEP')`));
+  const beforeClose = await entries(childId);
+  const beforeRequests = requests.filter(row => row.question !== 'title').length;
+  await closeActive(childId);
+  await showPanel();
+  assert.deepEqual((await sideRows()).sort(), ['SIDE_INLINE_QUESTION', '比较两种方案的适用场景'].sort());
+  await selectRow(other);
+  await closeActive(other);
+  await showPanel();
+  assert.equal((await sideRows()).length, 2);
+  assert.ok(!await js(`document.querySelector('[data-sidebar-scrollport]')?.innerText.includes('侧聊')`));
+  await selectRow(childId);
+  await until(() => js(`document.querySelector('[data-side-chat-session="${childId}"] [contenteditable="true"]')?.innerText.includes('DRAFT_TO_KEEP')`), 'Draft lost after closing and reopening the tab');
+  assert.ok(await js(`document.querySelector('[data-side-chat-session="${childId}"]').innerText.includes('SIDE_PROGRESS_OK')`));
+  assert.deepEqual(await entries(childId), beforeClose);
+  assert.equal(requests.filter(row => row.question !== 'title').length, beforeRequests);
+  await closeActive(childId);
+  assert.deepEqual(await entries(parentId), before);
+  report.checks.push('Closing both tabs retains both panel rows. Reopening restores the same history and draft without sending or changing the parent');
+  await submit(parentId, '/side');
+  const afterClose = await until(activeSide, 'Side did not reopen after close');
+  assert.notEqual(afterClose, childId);
+  assert.notEqual(afterClose, other);
+  childId = afterClose;
   report.childId = childId;
-  report.checks.push('The actual sidebar collapse control discards the temporary side; reopening starts a new blank conversation');
+  await until(() => js(`!!document.querySelector('[data-side-chat-session] [contenteditable="true"]')`), 'Fresh side did not finish loading');
   await submit(childId, '/side forbidden nested question');
   await until(() => js(`(()=>{const ctx=window.__dshSideChatTest;const state=ctx.conversation.input.for(ctx.sessions.scope(${JSON.stringify(childId)})).state.getSnapshot();return state.phase==='plain'&&document.querySelector('[data-side-chat-session] [contenteditable="true"]')?.textContent==='/side forbidden nested question';})()`), 'Nested side command was not refused while preserving its draft');
   assert.equal(requests.filter(row => row.question === 'side').length, 1);
@@ -272,9 +378,27 @@ async function run(host) {
   writeFileSync(join(data, 'side-chat.png'), (await host.capturePage()).toPNG());
   await submit(childId, 'SIDE_SLOW_QUESTION');
   await until(async () => requests.some(row => row.question === 'slow-side') && await running(childId), 'Slow side turn did not start');
-  await js(`(()=>{const sidebar=window.__dshSideChatTest.get('sidebarRight');sidebar.close(sidebar.active().id);})()`);
-  await until(() => js(`!document.querySelector('[data-side-chat-session]')`), 'Ending side chat did not close its panel');
+  await until(() => js(`document.querySelector('[data-side-chat-session]')?.innerText.includes('SIDE_RUNNING')`), 'In-flight response was missing from the side view');
+  await js(`document.querySelector('[data-sidebar-right-toggle]').click()`);
+  await until(() => js(`!window.__dshSideChatTest.get('sidebarRight').isExpanded()`), 'Streaming sidebar did not collapse');
+  await showPanel();
+  await until(() => js(`document.querySelector('${panel} [data-activity-row="${childId}"]')?.dataset.activityStatus === 'running'`), 'Running state missing');
+  assert.ok(!report.sideStreamClosed);
+  await selectRow(childId);
+  assert.ok(await js(`document.querySelector('[data-side-chat-session]').innerText.includes('SIDE_RUNNING')`));
+  assert.equal(requests.filter(row => row.question === 'slow-side').length, 1);
+  report.checks.push('Collapsed stream keeps running, shows in the panel and resumes without a duplicate request');
+  await closeActive(childId);
   assert.equal(await js(`window.__dshSideChatTest.get('sidebarRight').active().id`), originalTab.id);
+  await showPanel();
+  assert.equal((await sideRows()).length, 3);
+  assert.equal(await js(`document.querySelector('${panel} [data-activity-row="${childId}"]').dataset.activityStatus`), 'running');
+  assert.ok(!report.sideStreamClosed);
+  await selectRow(childId);
+  await until(() => js(`document.querySelector('[data-side-chat-session]')?.innerText.includes('SIDE_RUNNING')`), 'Streaming text lost when the tab closed');
+  assert.equal(requests.filter(row => row.question === 'slow-side').length, 1);
+  report.checks.push('The tab close button keeps an ongoing stream in the panel, including when no side tabs remain open');
+  await js(`window.__dshSideChatTest.get('sideChats').close("${parentId}", "${childId}")`);
   await until(() => report.sideStreamClosed, 'Ending side chat did not cancel its active stream');
   await until(() => js(`!window.__dshSideChatTest.sessions.list.getSnapshot().byId[${JSON.stringify(childId)}]`), 'The temporary side remains in the Session catalog after close');
   const archived = await js(`Array.from(window.__dshSideChatTest.get('workspaces').list.getSnapshot().archivedSessionIds)`);
@@ -288,13 +412,17 @@ async function run(host) {
   assert.notEqual(replacementId, childId);
   const replacementText = await js(`document.querySelector('[data-side-chat-session]').innerText`);
   assert.ok(!replacementText.includes('SIDE_CONTEXT_OK') && !replacementText.includes('CONTEXT_TOKEN_ALPHA') && !replacementText.includes('PARENT_RUNNING'));
-  report.checks.push('Reopening creates a fresh empty side conversation instead of resuming the discarded history');
+  report.checks.push('/side with all tabs closed creates a fresh empty side alongside the previous panel entries');
   report.reloaded = true;
   host.reload();
   await until(() => js('!!window.__dshSideChatTest'), 'The native frontend did not reload');
   await until(() => js(`!window.__dshSideChatTest.sessions.list.getSnapshot().byId[${JSON.stringify(replacementId)}]`), 'Leaving the page did not discard the temporary side');
   await until(() => running(parentId), 'The original turn did not survive leaving the side page');
   await until(() => js(`!document.querySelector('[data-side-chat-session]')`), 'A stale side panel survived the frontend reload');
+  await showPanel(false);
+  assert.deepEqual(await sideRows(), []);
+  await hidePanel();
+  await until(() => js(`["${emptyChild}", "${other}"].every(id => !window.__dshSideChatTest.sessions.list.getSnapshot().byId[id])`), 'Previously closed tabs survived reload');
   assert.deepEqual(await entries(parentId), before);
   report.checks.push('Reloading the Desktop/Web frontend expires its temporary side while the original main turn continues');
   releaseParent();
@@ -308,7 +436,28 @@ async function run(host) {
   assert.deepEqual(JSON.parse(readFileSync(join(profile, 'local-plugins/package.json'), 'utf8')), { private: true });
   report.checks.push('Original turn completes with no side questions or replies in its durable history; anonymous local-plugin manifest remains correct');
   await submit(parentId, '/side');
-  report.shutdownChildId = await until(() => js(`document.querySelector('[data-side-chat-session]')?.getAttribute('data-side-chat-session')`), 'The shutdown test side did not open');
+  report.shutdownChildId = await until(activeSide, 'The shutdown test side did not open');
+  releaseSide = undefined;
+  await submit(report.shutdownChildId, 'SIDE_SLOW_QUESTION');
+  await until(() => releaseSide && running(report.shutdownChildId), 'Final side stream did not start');
+  await closeActive(report.shutdownChildId);
+  releaseSide();
+  await until(async () => !(await running(report.shutdownChildId)), 'Side did not finish with the tab closed');
+  await showPanel();
+  await selectRow(report.shutdownChildId);
+  await until(() => js(`document.querySelector('[data-side-chat-session]')?.innerText.includes('SIDE_RUNNING Local fixture')`), 'Final text was lost while the tab was closed');
+  assert.equal(requests.filter(row => row.question === 'slow-side').length, 2);
+  await closeActive(report.shutdownChildId);
+  report.checks.push('A reply finishing with its tab closed can be read from the panel without a second request');
+  await showPanel();
+  await js(`document.querySelector('${panel} button[aria-label="新建侧聊"]').click()`);
+  await until(async () => { const id = await activeSide(); return id && id !== report.shutdownChildId; }, 'Second shutdown side did not open');
+  await hidePanel();
+  await js(`document.querySelector('[data-sidebar-right-toggle]').click()`);
+  await until(() => js(`!window.__dshSideChatTest.get('sidebarRight').isExpanded()`), 'Shutdown sidebar did not collapse');
+  await showPanel();
+  assert.equal((await sideRows()).length, 2);
+  report.checks.push('Both a closed tab and a collapsed side are retained until application shutdown');
 }
 mock.listen(0, '127.0.0.1', () => {
   writeFileSync(web ? join(profile, 'cordis.patch.yml') : join(home, 'desktop.patch.yml'), `- id: llm-deepseek\n  config:\n    baseURL: http://127.0.0.1:${mock.address().port}\n    apiKeyEnv: DSH_DESKTOP_FIXTURE_KEY\n    maxTokens: 4096\n- id: agent-preset-registry\n  config:\n    default: standard\n`);
