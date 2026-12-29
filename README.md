@@ -2,7 +2,7 @@
 
 在 DeepSeek Harness 的右侧栏开一个临时对话。主会话继续执行时，可以在侧聊中追问进度、解释一段输出，或者讨论下一步。同一个主会话下可以打开多个独立侧聊，关闭标签或收起右侧栏后可从会话面板找回。
 
-Side Chat 0.1.14-rc.2 适配 DeepSeek Harness 0.3.0-rc.2 和 0.3.0-alpha.1。在提供原生会话面板活动接口的客户端中，可使用新增的「侧边聊天」列表。使用 0.2.3-alpha.2 内核的用户请继续使用 [Side Chat 0.1.9](https://github.com/yhfgyyf/dsh-side-chat/releases/tag/v0.1.9)。
+Side Chat 0.1.15-alpha.1 适配 DeepSeek Harness 0.4.0-alpha.1、0.3.0-rc.2 和 0.3.0-alpha.1。在提供原生会话面板活动接口的客户端中，可使用新增的「侧边聊天」列表。使用 0.2.3-alpha.2 内核的用户请继续使用 [Side Chat 0.1.9](https://github.com/yhfgyyf/dsh-side-chat/releases/tag/v0.1.9)。
 
 - 输入 `/side`，或点击会话标题栏的“打开侧聊”按钮。
 - 输入 `/side 问题`，打开侧聊并直接提问。
@@ -21,12 +21,12 @@ Side Chat 0.1.14-rc.2 适配 DeepSeek Harness 0.3.0-rc.2 和 0.3.0-alpha.1。在
 
 ## 安装
 
-在 Desktop 的「插件 → 添加插件」中选择本地包 `dsh-side-chat-0.1.14-rc.2.tgz`，无需解压。升级前请先保存需要保留的临时侧聊内容。更新插件后重启 DSH。
+在 Desktop 的「插件 → 添加插件」中选择本地包 [dsh-side-chat-0.1.15-alpha.1.tgz](https://github.com/yhfgyyf/dsh-side-chat/releases/tag/v0.1.15-alpha.1)，无需解压。升级前请先保存需要保留的临时侧聊内容。更新插件后重启 DSH。
 
 Web 用户可在插件包所在目录执行以下命令，然后重启 Web 进程并刷新页面。
 
 ```sh
-dsh plugin --profile web add ./dsh-side-chat-0.1.14-rc.2.tgz
+dsh plugin --profile web add ./dsh-side-chat-0.1.15-alpha.1.tgz
 ```
 
 同一份插件包用于 macOS、Windows、Ubuntu 和麒麟；插件没有生产依赖，不携带平台原生库。App 不预装该插件，更新 App 不会替换已有插件。
